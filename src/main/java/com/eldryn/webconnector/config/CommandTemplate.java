@@ -11,6 +11,12 @@ public final class CommandTemplate {
         Matcher m = TOKEN.matcher(template);
         while (m.find()) if (!m.group(1).equals("action") && !parameters.contains(m.group(1))) throw new IllegalArgumentException("Command placeholder requires a validation rule: " + m.group(1));
     }
+    static void validateFixedCommand(String template) {
+        String label = template.stripLeading().split("\\s+", 2)[0];
+        if (label.replace("{action}", "").contains("{")) {
+            throw new IllegalArgumentException("Player-aware actions require a fixed command label");
+        }
+    }
     public static String render(String template, String action, Map<String, Object> payload) {
         Matcher matcher = TOKEN.matcher(template); StringBuilder result = new StringBuilder();
         while (matcher.find()) {

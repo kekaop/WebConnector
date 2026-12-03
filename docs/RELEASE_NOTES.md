@@ -1,26 +1,37 @@
-# WebConnector 2.0.0
+# WebConnector 2.1.0
 
-WebConnector 2.0 adds a public Java API and a shared action service, persistent operations with idempotency keys, scoped authentication, typed validation, and signed webhook delivery with retries.
+[Home](../README.md) · [Русский](ru/RELEASE_NOTES.md) · [Changelog](../CHANGELOG.md)
 
-- One Java 17-compatible JAR targets Paper 1.20.1–26.2; 26.3 compatibility is experimental.
-- API keys support names, expiry, action scopes and permissions, with IP/CIDR rules and bounded request/operation limits.
-- HTTP clients can submit actions, retain request/operation IDs and poll asynchronous results.
-- Idempotency reservations survive restarts. Interrupted work is recorded for reconciliation instead of being automatically repeated.
-- Java plugins can register private actions, explicitly publish HTTP endpoints and emit webhook events through Bukkit ServicesManager.
-- English documentation, Russian guides, OpenAPI, Java/Skript examples and a Paper smoke-test harness are included.
+WebConnector 2.1 lets a shop submit a reward while the player is offline. The server saves the order, waits for the required login, and reports what happened through HTTP and signed webhooks. One plugin JAR runs on Spigot, Paper, and Folia.
 
-## Upgrade
+## What changed
 
-**Version 1 configuration requires migration.** Empty secrets, unrestricted JSON interpolation and unrestricted file deletion are no longer accepted. The old configuration is left unchanged. Read the [migration guide](https://github.com/kekaop/WebConnector/blob/v2.0.0/docs/MIGRATION.md).
+- Actions can wait for a first login or a returning player. Set a waiting deadline per action and cancel a pending operation with the same authorized key that created it.
+- The server recovers its journal in the background. The game loop can run while `GET /api/server` returns `503 starting`. An authenticated `200 ready` signals that the API can accept, look up, and cancel operations.
+- Folia routes console commands to the global scheduler, Java player handlers to the player's entity scheduler, and chunk callbacks to their owning region. The caller chooses the execution context for custom Java actions.
+- A stable `server_id` identifies an instance in responses, saved operations, and signed webhooks. Keep it with the order and send retries to the same instance.
+- Administrators can configure IP ranges per key, opt in to trusted reverse proxies, and set separate limits for requests per IP, key, and action.
 
-The default configuration binds to localhost, generates a private secret and enables only `ping`. Shutdown and file deletion remain opt-in. Timeouts and command failures can leave partial external effects; retain the original idempotency key and reconcile before creating a new operation.
+## Before upgrading from 2.0
 
-## Downloads
+1. Stop the server and back up `plugins/WebConnector/config.yml` and the entire `plugins/WebConnector/operations/` directory. The configuration remains version `2`.
+2. Replace the server JAR and start Minecraft. Check `GET /api/server` with an authorized key before resuming the integration. Preserve existing order keys and server IDs.
+3. Use `submitAsync()` when calling actions from a game thread. Register actions during `onEnable` and compose `ready()` before reading recovered data.
+4. On Folia, move Java handlers that use a live player to `playerThread()` and use `runInRegion()` for chunk work. For a YAML command, confirm that its provider supports Folia and routes player or chunk work to the correct scheduler.
 
-- `WebConnector-2.0.0.jar`: server plugin.
-- `WebConnector-2.0.0-api.jar`: compile-only dependency for Java plugins; do not install or shade it.
-- `WebConnector-2.0.0-sources.jar` and `WebConnector-2.0.0-javadoc.jar`: developer references.
-- `WebConnector-2.0.0-docs.zip`: English/Russian documentation and integration examples.
-- `SHA256SUMS`: checksums for release assets.
+[Full migration guide](MIGRATION.md) · [Java execution contexts](JAVA_API.md#choose-an-execution-context)
 
-The automated suite uses real HTTP requests and mock webhook receivers across the 1.20.1/1.20.6/1.21.11/26.2/26.3 API matrix. API/runtime tests do not certify every live Paper or third-party Skript addon combination; see [testing](https://github.com/kekaop/WebConnector/blob/v2.0.0/docs/TESTING.md).
+## Try a deferred reward
+
+1. On a test server, enable `actions.grant-reward` from the bundled configuration and allow it for your test key.
+2. Send `POST /api/grant-reward` with `{"player":"Steve","amount":3}`, the key, and a stable `Idempotency-Key`. If the player is offline, expect `202` and save the `Location` response header.
+3. Let the player join and poll that location. A successful YAML command reports `COMPLETED` with `command_dispatch`. Check the game state for confirmation or use a Java handler that explicitly reports `verified_handler`.
+4. Repeat the original request with the same key and payload. The response gives the same operation ID with `replayed: true`.
+
+[Action setup](CONFIGURATION.md#wait-for-a-player) · [HTTP request and status examples](HTTP_API.md)
+
+## Compatibility and files
+
+The supported Minecraft range is 1.20.1–26.2. Minecraft 26.3 remains experimental. The Folia player workflow was exercised on 1.20.1, 1.21.11, and 26.1.2. On Folia 26.2 and 26.3 the live checks cover startup, HTTP, and Java API registration. Use the Java runtime required by your server. [Compatibility matrix](COMPATIBILITY.md) · [Recorded checks](TESTING.md#recorded-21-runs)
+
+Install the main `WebConnector` JAR in `plugins/`. Use the `-api.jar` as a compile-only dependency in plugins that call the Java API. The docs ZIP contains the bilingual guides, OpenAPI definition, sample configuration, and integration examples.

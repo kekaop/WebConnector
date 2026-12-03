@@ -1,6 +1,7 @@
 config-version: 2
 
 server:
+  id: "lobby-01"
   name: "lobby-01"
   host: "127.0.0.1"
   port: 25575
@@ -18,6 +19,11 @@ security:
   shared-secret-permissions: []
   shared-secret-allow-dangerous: false
   ip-allowlist: []
+  # ip-whitelist takes precedence over ip-allowlist when present.
+  # ip-whitelist:
+  #   enabled: true
+  #   addresses: ["127.0.0.1", "::1"]
+  #   trusted-proxies: []
   api-keys: {}
   # shop:
   #   secret: "<random secret of at least 32 characters>"
@@ -26,6 +32,7 @@ security:
   #   actions: [grant-pass]
   #   permissions: []
   #   allow-dangerous: false
+  #   ip-allowlist: ["127.0.0.1"]
 
 limits:
   max-body-size-kb: 64
@@ -37,6 +44,22 @@ limits:
   http-threads: 4
   action-threads: 2
   action-queue: 128
+  # Opt in to token buckets and independent HTTP limits.
+  # http:
+  #   enabled: true
+  #   global: {requests-per-minute: 600, burst: 50}
+  #   per-ip: {requests-per-minute: 120, burst: 20}
+  #   per-api-key: {requests-per-minute: 60, burst: 10}
+  #   per-action: {requests-per-minute: 60, burst: 10}
+  #   authentication-failures: {requests-per-minute: 10}
+  #   max-concurrent-requests: 32
+
+deferred-actions:
+  enabled: true
+  max-pending-global: 10000
+  max-pending-per-player: 100
+  expiration-check-interval-seconds: 60
+  max-dispatch-per-tick: 5
 
 operations:
   max-records: 10000
@@ -71,6 +94,25 @@ actions:
         allowed: [vip, premium]
     commands:
       - "lp user {player} parent add {pass}"
+  grant-reward:
+    description: "Grant diamonds after the player joins"
+    enabled: false
+    expose-http: true
+    require-idempotency: true
+    async: true
+    validation:
+      player: {type: player_name}
+      amount: {type: integer, minimum: 1, maximum: 64}
+    execution:
+      player-parameter: player
+      require-online: true
+      require-played-before: true
+      on-offline: defer
+      on-unknown-player: defer
+      defer-expiration-seconds: 0
+      join-delay-ticks: 20
+    commands:
+      - "give {player} minecraft:diamond {amount}"
   shutdownNode:
     description: "Stop this Minecraft server"
     enabled: false

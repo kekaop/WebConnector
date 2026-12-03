@@ -1,10 +1,10 @@
 # WebConnector
 
-[English](README.md) · [Русский](README.ru.md) · [Downloads](https://github.com/kekaop/WebConnector/releases) · [HTTP reference](docs/HTTP_API.md) · [Java API](docs/JAVA_API.md)
+[English](README.md) · [Русский](README.ru.md) · [Downloads](https://github.com/kekaop/WebConnector/releases) · [What's new in 2.1](docs/RELEASE_NOTES.md) · [HTTP reference](docs/HTTP_API.md) · [Java API](docs/JAVA_API.md)
 
 WebConnector connects a Minecraft server to websites, shops, Discord bots and other plugins. Define allowed actions in YAML or Java, call them through an authenticated HTTP API, and send signed game events to your services.
 
-One JAR targets Paper **1.20.1–26.2**, with **experimental 26.3 compatibility**. It uses Java 17 bytecode and the common Bukkit API, without NMS. Use the Java version required by your server: Java 17 for 1.20.1–1.20.4, Java 21 for 1.20.5–1.21.11, and Java 25 for 26.1+. See [compatibility and verification](docs/COMPATIBILITY.md). Folia, proxy servers and client mod loaders are not supported.
+WebConnector 2.1 uses one Java 17 JAR for **Spigot, Paper, and Folia**. The target range remains **1.20.1–26.2**, with experimental 26.3 compatibility. Use the Java version required by the server, and check which Folia builds have live player coverage. [Compatibility and verification](docs/COMPATIBILITY.md)
 
 ## Features
 
@@ -12,6 +12,9 @@ One JAR targets Paper **1.20.1–26.2**, with **experimental 26.3 compatibility*
 - A public Java API registered with Bukkit `ServicesManager`. Java actions stay private unless explicitly exposed to HTTP.
 - Shared parameter validation, bounded queues, request deadlines and rate limits by IP, key and action.
 - Persistent operation status and `Idempotency-Key` reservations, including across restarts.
+- Player-aware actions that can wait for a login, expire, or be cancelled before execution.
+- Independent HTTP token buckets and IP restrictions for individual keys, with optional trusted proxy handling.
+- A stable server ID in HTTP responses, operation records, and signed webhooks for networks with several servers.
 - Console commands with validated placeholders, optional restricted file deletion and controlled server shutdown.
 - Signed webhook events, filters, per-route endpoints and retries with exponential backoff.
 - Live reload of actions, authentication and event routes; English and Russian documentation.
@@ -20,12 +23,14 @@ WebConnector is a gateway for one Minecraft server. It does not provide a dashbo
 
 ## Install
 
-1. Download `WebConnector-2.0.0.jar` from [GitHub Releases](https://github.com/kekaop/WebConnector/releases/latest) and place it in `plugins/`.
+1. Place the WebConnector server JAR from [GitHub Releases](https://github.com/kekaop/WebConnector/releases) or your local build in `plugins/`.
 2. Start the server. WebConnector creates `plugins/WebConnector/config.yml` and generates a random API secret.
 3. Keep the secret private. Configure allowed actions and give each external service its own scoped key.
 4. Run `/webconnector reload` for action/key/event changes. Restart for bind address, port, worker or journal-capacity changes.
 
 The default listener is `127.0.0.1:25575`, and the default key can call only `ping`. Shutdown and file deletion are disabled. A remote client needs a reachable port or reverse proxy; plugin-only hosting works when the host allows an additional listening port.
+
+After the game server starts, authenticated `GET /api/server` can return `503 starting` while WebConnector recovers its journal. Wait for `200 ready` before sending actions. [HTTP readiness](docs/HTTP_API.md#identify-the-server)
 
 Existing 1.x installations must follow the [migration guide](docs/MIGRATION.md). Version 2 deliberately rejects unversioned configuration instead of enabling old unsafe defaults.
 
@@ -41,6 +46,8 @@ curl --fail-with-body http://127.0.0.1:25575/api/ping \
 ```
 
 The response includes `status`, `request_id` and `operation_id`. Reward and payment actions should require an `Idempotency-Key` derived from the external order ID. Reuse that key when retrying; do not generate a new key for the same business operation.
+
+For rewards that require the player to be online, enable the bundled `grant-reward` example and grant the shop key access to that action. The API returns `202` while it waits for the player. A shop that talks to several servers should save the target `server_id` with the order and send every retry to that same server. See [player-dependent actions](docs/CONFIGURATION.md#wait-for-a-player) and [shop integration](docs/MIGRATION.md#route-shop-orders-to-one-server).
 
 ## Documentation
 

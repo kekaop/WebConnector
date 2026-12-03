@@ -32,17 +32,37 @@ event-routes:
 
 For another Bukkit event, use a simple route name and `event-class: fully.qualified.EventClass`. Event payload templates traverse public `getX`/`isX` getters, up to eight levels; `getClass`, methods with arguments and arbitrary methods are not available. Snapshot data suitable for that event's thread. Prefer low-volume events; publishing every movement/block event can fill the queue.
 
+On Folia, a template can read entity and block or chunk fields only from their owning region. Common safe fields include `{event.player.name}`, `{event.player.uniqueId}` and `{event.player.world.name}` in `PlayerJoinEvent`. An async or foreign-region event yields an empty value for unavailable fields. World traversal is limited to identity and environment. For data that requires another region or an unsupported object traversal, collect the fields on the owner and send a scalar payload through `publishEvent`.
+
 ```json
 {
   "id":"557a1b07-2066-4c73-bad2-e777ac8bfa66",
   "type":"player.join",
   "timestamp":"2026-09-19T10:20:00Z",
   "server":"lobby-01",
+  "server_id":"lobby-01",
   "data":{"player":"Steve","uuid":"...","world":"lobby"}
 }
 ```
 
 For older NodeDashboard receivers, set `legacy-payload: true`. Fields then remain at the top level, with `event` (or `event-dispatch.event-name-field`), `id` and `timestamp`. Existing custom headers can be retained. Signatures are added in both formats.
+
+## Receive operation changes
+
+Use a route with `type: operation.completed` and omit `event-class`. Set up additional routes for `operation.deferred`, `operation.ready`, `operation.failed`, `operation.cancelled`, or `operation.expired` as needed.
+
+```yaml
+event-routes:
+  reward-completed:
+    type: operation.completed
+    filters:
+      action: grant-reward
+    endpoint: "https://integration.example.com/minecraft/rewards"
+```
+
+The signed envelope includes `server_id`. The `data` object contains `operation_id`, the original `request_id`, `action`, `state`, the player name and UUID when available, and `result` in a terminal state. `confirmation` is `command_dispatch` or `verified_handler` when reported by the handler. Request payloads and authorization headers stay out of these events.
+
+WebConnector publishes these events after saving the transition. A dropped or failed webhook does not repeat the underlying action. Use `GET /api/operations/{operation_id}` as the source for the current state. Deferred dispatch continues when webhooks are disabled.
 
 ## Verify signatures
 

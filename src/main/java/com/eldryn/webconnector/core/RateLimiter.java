@@ -11,6 +11,7 @@ public final class RateLimiter {
     private final int capacity;
     public RateLimiter(int capacity) { this(capacity, Clock.systemUTC()); }
     public RateLimiter(int capacity, Clock clock) { this.capacity = capacity; this.clock = clock; }
+    public long retryAfterSeconds() { return (60000 - Math.floorMod(clock.millis(), 60000) + 999) / 1000; }
     public synchronized boolean acquire(String identity, int limit) {
         long minute = clock.millis() / 60000;
         Window previous = windows.get(identity);

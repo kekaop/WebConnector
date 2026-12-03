@@ -1,0 +1,89 @@
+name: Minecraft integration tests
+
+on:
+  workflow_dispatch:
+    inputs:
+      accept_eula:
+        description: I accept the Minecraft EULA for these isolated test servers (https://aka.ms/MinecraftEULA)
+        required: true
+        type: boolean
+
+permissions:
+  contents: read
+
+jobs:
+  servers:
+    if: inputs.accept_eula
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { platform: paper, version: '1.21.11', build: 132, java: '21', clients: true }
+          - { platform: folia, version: '1.20.1', build: 17, java: '17', clients: true }
+          - { platform: folia, version: '1.21.11', build: 14, java: '21', clients: true }
+          - { platform: folia, version: '26.1.2', build: 8, java: '25', clients: true }
+          - { platform: folia, version: '26.2', build: 7, java: '25', clients: false }
+          - { platform: folia, version: '26.3', build: 30, java: '25', clients: false }
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        id: server-java
+        with:
+          distribution: temurin
+          java-version: ${{ matrix.java }}
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+      - uses: actions/setup-node@v4
+        if: matrix.clients
+        with:
+          node-version: '24'
+      - name: Assemble plugin and Java example
+        run: bash ./gradlew stageIntegrationJars --no-daemon
+      - name: Fetch and verify the pinned server
+        env:
+          SERVER_PLATFORM: ${{ matrix.platform }}
+          SERVER_VERSION: ${{ matrix.version }}
+          SERVER_BUILD: ${{ matrix.build }}
+        run: |
+          mkdir -p build/integration
+          user_agent="WebConnector-CI/2.1 (https://github.com/$GITHUB_REPOSITORY)"
+          metadata=$(curl -fsS --retry 3 -A "$user_agent" \
+            "https://fill.papermc.io/v3/projects/$SERVER_PLATFORM/versions/$SERVER_VERSION/builds/$SERVER_BUILD")
+          url=$(jq -er '.downloads["server:default"].url' <<< "$metadata")
+          checksum=$(jq -er '.downloads["server:default"].checksums.sha256' <<< "$metadata")
+          curl -fsS --retry 3 -A "$user_agent" "$url" -o build/integration/server.jar
+          printf '%s  %s\n' "$checksum" build/integration/server.jar | sha256sum --check -
+          printf 'eula=true\n' > build/integration/eula.txt
+      - name: Exercise the server
+        env:
+          SERVER_JAVA: ${{ steps.server-java.outputs.path }}
+          SERVER_PLATFORM: ${{ matrix.platform }}
+          SERVER_VERSION: ${{ matrix.version }}
+          USE_CLIENTS: ${{ matrix.clients }}
+        run: |
+          if [ "$USE_CLIENTS" = true ]; then
+            npm --prefix build/integration install --ignore-scripts --no-audit minecraft-protocol@1.68.0
+            options=()
+            if [ "$SERVER_PLATFORM" = folia ]; then
+              options+=(--folia --example build/integration/plugins/WebConnectorExample.jar)
+            fi
+            python examples/testbed/run_deferred_smoke.py "${options[@]}" \
+              --paper build/integration/server.jar --plugin build/integration/plugins/WebConnector.jar \
+              --java "$SERVER_JAVA/bin/java" --version "$SERVER_VERSION" --node-modules build/integration/node_modules \
+              --directory build/integration/run --eula-from build/integration/eula.txt --load-count 320
+          else
+            python examples/testbed/run_smoke.py --paper build/integration/server.jar \
+              --plugin build/integration/plugins/WebConnector.jar --example build/integration/plugins/WebConnectorExample.jar \
+              --java "$SERVER_JAVA/bin/java" --directory build/integration/run --eula-from build/integration/eula.txt
+          fi
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: minecraft-${{ matrix.platform }}-${{ matrix.version }}
+          path: |
+            build/integration/run/*-result.json
+            build/integration/run/paper-run-*.log
+            build/integration/run/server.log

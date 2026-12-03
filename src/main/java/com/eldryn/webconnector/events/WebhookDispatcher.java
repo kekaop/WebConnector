@@ -29,7 +29,7 @@ public final class WebhookDispatcher implements AutoCloseable {
         }
     }
     private volatile List<Route> routes = List.of();
-    private final String serverName;
+    private final String serverName, serverId;
     private final Duration timeout;
     private final int attempts;
     private final long backoffMillis;
@@ -40,7 +40,11 @@ public final class WebhookDispatcher implements AutoCloseable {
     private final AtomicLong sent = new AtomicLong(), failed = new AtomicLong(), dropped = new AtomicLong();
     private volatile boolean closed;
     public WebhookDispatcher(String serverName, int capacity, int attempts, Duration timeout, long backoffMillis, Logger logger) {
+        this(serverName, serverName, capacity, attempts, timeout, backoffMillis, logger);
+    }
+    public WebhookDispatcher(String serverName, String serverId, int capacity, int attempts, Duration timeout, long backoffMillis, Logger logger) {
         this.serverName = serverName; this.capacity = new Semaphore(capacity); this.attempts = attempts;
+        this.serverId = serverId;
         this.timeout = timeout; this.backoffMillis = backoffMillis; this.logger = logger;
         queue = new ScheduledThreadPoolExecutor(2, ActionService.factory("webhooks")); queue.setRemoveOnCancelPolicy(true);
         client = HttpClient.newBuilder().connectTimeout(timeout).followRedirects(HttpClient.Redirect.NEVER).build();
@@ -59,6 +63,7 @@ public final class WebhookDispatcher implements AutoCloseable {
             Map<String, Object> body = new LinkedHashMap<>();
             if (route.legacy()) { body.putAll(data); body.put(route.legacyEventField(), route.name()); }
             else { body.put("type", type); body.put("server", serverName); body.put("data", data); }
+            body.put("server_id", serverId);
             body.put("id", id); body.put("timestamp", timestamp);
             String json = Json.GSON.toJson(body);
             if (json.getBytes(StandardCharsets.UTF_8).length > 65536 || !capacity.tryAcquire()) { dropped.incrementAndGet(); continue; }

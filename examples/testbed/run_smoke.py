@@ -21,30 +21,60 @@ def free_port():
         return sock.getsockname()[1]
 
 
+def select_built_jar(directory, prefix, flag):
+    classifiers = ("-api.jar", "-javadoc.jar", "-sources.jar")
+    candidates = [jar for jar in directory.glob(f"{prefix}-*.jar")
+                  if jar.is_file() and not jar.name.endswith(classifiers)]
+    if len(candidates) != 1:
+        raise ValueError(f"Expected one built {prefix} JAR. Run gradlew build or specify {flag}.")
+    return candidates[0]
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--paper", required=True, type=pathlib.Path)
     parser.add_argument("--java", default="java")
+    parser.add_argument("--plugin", type=pathlib.Path, help="WebConnector JAR to test")
+    parser.add_argument("--example", type=pathlib.Path, help="Use an example plugin built against a previous API")
+    parser.add_argument("--cached-vanilla", type=pathlib.Path, help="Optional existing Paperclip cache JAR")
     parser.add_argument("--directory", required=True, type=pathlib.Path)
     parser.add_argument("--accept-eula", action="store_true", help="Accept https://aka.ms/MinecraftEULA for this test server")
+    parser.add_argument("--eula-from", type=pathlib.Path, help="Use an existing EULA file containing eula=true")
     args = parser.parse_args()
-    if not args.accept_eula:
+    if args.eula_from and "eula=true" not in args.eula_from.read_text(encoding="utf-8").splitlines():
+        parser.error("The supplied EULA file must contain eula=true")
+    if not args.accept_eula and not args.eula_from:
         parser.error("Read the Minecraft EULA and explicitly pass --accept-eula to launch the test server")
-    directory = args.directory.resolve()
+    directory = args.directory.absolute()
     if directory.exists() and any(directory.iterdir()):
         parser.error("Test directory must be empty; use a new directory for each run")
-    repo = pathlib.Path(__file__).resolve().parents[2]
-    plugin = repo / "build/libs/WebConnector-2.0.0.jar"
-    example = repo / "build/libs/WebConnectorExample-2.0.0.jar"
+    libraries = pathlib.Path(__file__).resolve().parents[2] / "build/libs"
+    try:
+        plugin = args.plugin or select_built_jar(libraries, "WebConnector", "--plugin")
+        example = args.example
+        if example is None and plugin.name.startswith("WebConnector-"):
+            matching = libraries / plugin.name.replace("WebConnector-", "WebConnectorExample-", 1)
+            if matching.is_file():
+                example = matching
+        example = example or select_built_jar(libraries, "WebConnectorExample", "--example")
+    except ValueError as error:
+        parser.error(str(error))
     if not plugin.is_file() or not example.is_file():
         parser.error("Run gradlew build first")
     directory.mkdir(parents=True, exist_ok=True)
     plugins = directory / "plugins"
     plugins.mkdir()
     shutil.copy2(args.paper.resolve(), directory / "paper.jar")
+    if args.cached_vanilla:
+        cache = directory / "cache"
+        cache.mkdir()
+        shutil.copy2(args.cached_vanilla, cache / args.cached_vanilla.name)
     shutil.copy2(plugin, plugins / plugin.name)
     shutil.copy2(example, plugins / example.name)
-    (directory / "eula.txt").write_text("eula=true\n", encoding="utf-8")
+    if args.eula_from:
+        shutil.copy2(args.eula_from, directory / "eula.txt")
+    else:
+        (directory / "eula.txt").write_text("eula=true\n", encoding="utf-8")
     game_port, api_port = free_port(), free_port()
     (directory / "server.properties").write_text(
         f"server-ip=127.0.0.1\nserver-port={game_port}\nonline-mode=true\nview-distance=2\nsimulation-distance=2\n"
@@ -59,8 +89,10 @@ def main():
     data.mkdir()
     (data / "config.yml").write_text(config, encoding="utf-8")
     lines = queue.Queue()
-    process = subprocess.Popen([args.java, "-Xms512M", "-Xmx1G", "-jar", "paper.jar", "--nogui"], cwd=directory,
-                               stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, encoding="utf-8", errors="replace")
+    flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+    process = subprocess.Popen([args.java, "-Xms512M", "-Xmx1G", "-XX:ActiveProcessorCount=4", "-jar", "paper.jar", "--nogui"], cwd=directory,
+                               stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, encoding="utf-8", errors="replace",
+                               creationflags=flags)
     transcript = []
 
     def consume():
@@ -94,6 +126,16 @@ def main():
                 pass
         if not ready:
             raise RuntimeError("Paper did not become ready; inspect server.log")
+        api_deadline = time.monotonic() + 210
+        while time.monotonic() < api_deadline and process.poll() is None:
+            try:
+                if call("server")[0] == 200:
+                    break
+            except (urllib.error.URLError, TimeoutError, ConnectionError):
+                pass
+            time.sleep(0.1)
+        else:
+            raise RuntimeError("WebConnector journal did not become ready; inspect server.log")
         assert call("ping", {})[0] == 200
         first = call("example.echo", {"player": "Steve"}, "smoke-order")
         second = call("example.echo", {"player": "Steve"}, "smoke-order")
@@ -112,8 +154,9 @@ def main():
         process.stdin.flush()
         time.sleep(1)
         assert call("ping", {})[0] == 200
-        report = {"passed": True, "plugin_sha256": hashlib.sha256(plugin.read_bytes()).hexdigest(),
-                  "paper_sha256": hashlib.sha256(args.paper.read_bytes()).hexdigest(),
+        report = {"passed": True, "plugin_sha256": hashlib.sha256((plugins / plugin.name).read_bytes()).hexdigest(),
+                  "paper_sha256": hashlib.sha256((directory / "paper.jar").read_bytes()).hexdigest(),
+                  "example_sha256": hashlib.sha256((plugins / example.name).read_bytes()).hexdigest(),
                   "checks": ["plugin enable", "ServicesManager API", "main-thread handler", "HTTP", "idempotency", "validation", "polling", "reload"]}
         (directory / "smoke-result.json").write_text(json.dumps(report, indent=2), encoding="utf-8")
         print(json.dumps(report, indent=2))

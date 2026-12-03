@@ -2,6 +2,22 @@
 
 [Home](../README.md) · [Русский](ru/GUIDE.md#обновление-с-1x)
 
+## Upgrade an existing 2.x installation
+
+Stop the server and back up `config.yml` and the whole `operations/` directory. The configuration remains version `2`. Actions start using player policies only when you add their `execution` sections. The journal reads existing rows and retains their idempotency reservations. Existing `security.ip-allowlist` and fixed window limits stay in effect until you add the new sections. Test pre-existing integrations with the unchanged configuration first.
+
+In 2.1, wait for an authenticated `200 ready` from `/api/server` after startup. Java plugins can register actions in `onEnable` and compose `ready()` to read the recovered journal. Replace game-thread calls to synchronous `submit` with `submitAsync`. When moving to Folia, audit the owner of every Bukkit access in custom handlers and the compatibility of third-party commands. [Java API migration](JAVA_API.md#choose-an-execution-context)
+
+When adopting player-aware actions, place the journal on persistent storage, choose a stable `server.id`, and update clients to handle the waiting and expiry states. Verify the journal backup before rolling back to a binary that predates those states.
+
+## Route shop orders to one server
+
+1. Assign a unique `server.id` to each WebConnector instance and verify it with `GET /api/server`.
+2. In your order database, atomically assign one server to each reward before sending its first HTTP request. Keep the order ID and target server together.
+3. Use the same named API key, `Idempotency-Key`, action, and payload for every retry. Validate the response `server_id` against the saved assignment.
+4. When the API returns `202`, store the operation ID and poll its `Location`. Treat webhooks as notifications to refresh order status.
+5. If the result is uncertain, reconcile against server state before issuing a replacement. Route failover to a different Minecraft server can deliver the same reward a second time.
+
 ## Upgrade from 1.x
 
 Stop the server and back up the old JAR and `plugins/WebConnector/`. Version 2 rejects unversioned/older configuration with a migration message and leaves the original file intact. Create a version 2 configuration from the bundled sample, then move reviewed actions and routes into it. There is no automatic migration of unrestricted command interpolation or file deletion.

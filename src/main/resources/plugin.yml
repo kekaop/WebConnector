@@ -2,6 +2,7 @@ name: WebConnector
 version: '${version}'
 main: com.eldryn.webconnector.WebConnectorPlugin
 api-version: '1.20'
+folia-supported: true
 description: Secure HTTP and Java action gateway with signed webhooks
 authors: [Orven]
 website: https://github.com/kekaop/WebConnector
@@ -9,7 +10,7 @@ commands:
   webconnector:
     description: Manage WebConnector actions, operations and event routes
     aliases: [wc]
-    usage: /webconnector <status|reload|actions|action|operations|test|events|diagnostics>
+    usage: /webconnector <status|reload|actions|action|operations|test|deferred|events|diagnostics>
 permissions:
   webconnector.admin:
     default: op
@@ -18,6 +19,9 @@ permissions:
       webconnector.status: true
       webconnector.execute: true
       webconnector.diagnostics: true
+      webconnector.deferred.view: true
+      webconnector.deferred.cancel: true
+      webconnector.deferred.reconcile: true
   webconnector.reload:
     default: op
   webconnector.status:
@@ -25,6 +29,12 @@ permissions:
   webconnector.execute:
     default: op
   webconnector.diagnostics:
+    default: op
+  webconnector.deferred.view:
+    default: op
+  webconnector.deferred.cancel:
+    default: op
+  webconnector.deferred.reconcile:
     default: op
   webconnector.dangerous:
     description: Explicitly allow dangerous actions from in-game commands

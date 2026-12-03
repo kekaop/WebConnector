@@ -38,6 +38,7 @@ class EdgeCasesTest {
         }, 1, 1, 100, 100, CoreTest.logger(), (t,p)->{})) {
             service.registerAction(CoreTest.action("ping").build());
             assertThrows(IllegalStateException.class, () -> service.execute("ping", Map.of()));
+            assertThrows(IllegalStateException.class, () -> service.submit("ping", Map.of()));
             assertTrue(service.getOperations().isEmpty());
             assertTrue(service.executeAsync("ping", Map.of()).get(1, TimeUnit.SECONDS).successful());
         }

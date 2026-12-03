@@ -8,16 +8,21 @@
 | Explicit version 2 migration message | Follow [migration](MIGRATION.md); the old file is unchanged |
 | Connection refused from a remote host | Default bind is localhost; check host port allocation, firewall and reverse proxy |
 | 401 | Header name/value, key enabled flag and expiry |
-| 403 | Direct-peer CIDR, action scope, action permission and dangerous flag |
+| 403 | Global and per-key IP lists, trusted proxy hops, action scope, action permission, and dangerous flag |
 | 400 on a previously accepted payload | Unknown fields, alias conflict, typed validation, missing JSON content type, required idempotency key |
-| 409 | Same key with a different payload/action, or another dangerous handler still executing |
-| 429 | Per-minute limits, bounded action queue, or full persistent journal |
+| 409 | Idempotency conflict, player state conflict, an operation past its cancellation boundary, or a dangerous handler still executing |
+| 429 | Read `code` to distinguish rate, active queue, deferred queue, and journal limits |
 | 500 / failed operation | Inspect the operation ID, downstream plugin state and storage; do not blindly issue a new key |
+| `503 starting` | The journal is recovering in the background. Poll `GET /api/server` for `200 ready`. |
+| `503 unavailable` after startup | Check the journal lock, file permissions, and startup log before submitting more actions. |
+| Folia reports a thread-ownership error | Check the action's scheduler and whether the command provider supports Folia. Use `playerThread()` for the target entity and `runInRegion()` for chunk state. |
 | Webhooks not received | Enabled route, matching type/filter, endpoint, signing secret and `/webconnector events` counters |
 | Reload rejected | Invalid candidate, Java action name conflict, unavailable event class or restart-only setting changed |
-| Command succeeded but external work still pending | Console dispatch only confirms dispatch; use a Java integration to track another plugin's asynchronous work |
+| Operation waiting for a player | Check its `waiting_reason`, saved UUID, and expiry with `/webconnector deferred info <id>`. A confirmed UUID remains bound if the name changes. |
+| `action_definition_changed` or `action_unavailable` | Compare the current action and key scopes with the version that accepted the order. Reconcile the external order before replacing it. |
+| Completed operation has `command_dispatch` | Bukkit accepted the commands. Check game state for the actual effect or use a verified Java handler. |
 
-`/webconnector diagnostics` reports the running Java/Bukkit version, service health, journal size and webhook counters without revealing credentials. HTTP errors include request IDs; operation logs include both request and operation IDs for correlation.
+`/webconnector diagnostics` reports the server ID, Java/Bukkit version, service health, journal size, HTTP and webhook counters, and the maximum observed indexed join lookup time. Use the ID from the relevant instance when correlating requests and operations in a network.
 
 ## Journal maintenance
 
@@ -27,8 +32,8 @@ For archiving, stop the server, take a consistent backup of the entire `operatio
 
 ## Timeout and shutdown recovery
 
-A queued action that expires never executes later. A running action can have partial effects and may finish after its public timeout. Dangerous-action exclusion stays held until the actual handler returns. Plugin shutdown marks unfinished operations cancelled; a process crash leaves them to recover as failed/interrupted on next startup. The same key replays the recorded outcome. Explicitly reconcile any uncertain reward, payment, file or shutdown action before creating a new operation.
+An expired or cancelled operation stays terminal. A running action can have partial effects and may finish after its public timeout. Dangerous-action exclusion stays held until the handler returns. Graceful shutdown preserves waiting and safely queued player-aware operations. Legacy unfinished work is cancelled on graceful shutdown. A crash after an execution claim records `FAILED` with `interrupted` on the next startup. Retry the original key to read the result, and reconcile game state and the external order before issuing a new key.
 
 ## Rollback
 
-Stop the server, restore the previous plugin and its matching configuration, and retain an untouched backup of the 2.x journal. Version 1 does not understand durable idempotency, so do not keep automatic reward retries enabled during rollback. Never overwrite the game world as part of a WebConnector rollback.
+Stop the server and back up the current journal before restoring the previous plugin and configuration. Older builds can reject journal records containing the new waiting states. Resolve or export active orders before restoring an older journal. Coordinate the idempotency cutoff with external clients to avoid repeating work. Keep the game world intact.

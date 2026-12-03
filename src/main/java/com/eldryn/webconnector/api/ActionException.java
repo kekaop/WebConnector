@@ -4,7 +4,12 @@ package com.eldryn.webconnector.api;
 public final class ActionException extends RuntimeException {
     private final int httpStatus;
     private final String code;
-    public ActionException(int httpStatus, String code, String message) { super(message); this.httpStatus = httpStatus; this.code = code; }
+    private final long retryAfter;
+    public ActionException(int httpStatus, String code, String message) { this(httpStatus, code, message, 0); }
+    public ActionException(int httpStatus, String code, String message, long retryAfter) {
+        super(message); this.httpStatus = httpStatus; this.code = code; this.retryAfter = retryAfter;
+    }
     public int httpStatus() { return httpStatus; }
     public String code() { return code; }
+    public long retryAfter() { return retryAfter; }
 }

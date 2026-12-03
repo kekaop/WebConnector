@@ -16,7 +16,7 @@ Prefer: respond-async
 
 Успешная завершённая операция возвращает 200 с `status: success`, `request_id`, `operation_id`, `operation_request_id`, `replayed` и `result`. Незавершённая операция возвращает 202 с `status: accepted` и теми же идентификаторами. Заголовок `Location` содержит путь статуса. Асинхронность задаётся `async: true` в действии либо заголовком `Prefer: respond-async`.
 
-Статус читается через `GET /api/operations/<UUID>` с тем же именованным ключом. Ответ 200 содержит объект `operation`: `id`, `action`, `created_at`, `state`, `initiator`, `request_id`; после завершения — `completed_at` и `result`. Состояния: `QUEUED`, `RUNNING`, `COMPLETED`, `FAILED`, `CANCELLED`. Ответ 200 на GET означает успешное чтение статуса, а не успех действия. Чужая операция скрывается ответом 404.
+Статус читается через `GET /api/operations/<UUID>` с тем же именованным ключом. Ответ 200 содержит объект `operation` с идентификатором, состоянием и временем обновления. Итоговые состояния `COMPLETED`, `FAILED`, `CANCELLED` и `EXPIRED` содержат `completed_at` и `result`. В начале жизненного цикла возможны `WAITING_FIRST_JOIN`, `WAITING_PLAYER`, `QUEUED` и `RUNNING`. Об успехе самого действия говорит `operation.state` и его результат. При попытке прочитать чужую операцию API вернёт 404.
 
 | Код | Значение |
 | --- | --- |
@@ -27,6 +27,7 @@ Prefer: respond-async
 | 409 | Конфликт ключа либо уже выполняется опасное действие |
 | 429 | Лимит частоты, очередь или журнал заполнен |
 | 500 | Ошибка обработчика, хранилища или сервиса |
+| 503 | Сервис загружает журнал или временно недоступен |
 
 Ошибки до запуска содержат `status: error`, `request_id`, `code`, `message`. Ошибки обработчика также содержат `operation_id` и `result`. Каждый запрос получает новый request ID; `operation_request_id` относится к исходному запросу операции.
 
@@ -34,11 +35,30 @@ Prefer: respond-async
 
 `Idempotency-Key` содержит 1–128 символов `[A-Za-z0-9._:-]` и действует в пределах стабильного имени клиента для всех действий. Повтор с тем же действием и проверенным JSON возвращает прежнюю операцию. Другой JSON или действие с тем же ключом вызывает 409. Используйте ID заказа, сохраняйте его при сетевых повторах и не меняйте имя ключа при ротации секрета.
 
-Резервирование записывается и сбрасывается на диск до запуска обработчика. После аварии незавершённая операция становится `FAILED/interrupted` и не запускается автоматически снова. Это защита от автоматического повторного выполнения, а не транзакционный откат: часть сторонних команд могла выполниться. При таймауте работающий обработчик может завершиться позже. Перед новым ключом сверяйте заказ и состояние сервера; сохраняйте резервную копию журнала.
+Резервирование записывается на диск до запуска обработчика. Ожидание игрока сохраняется после перезапуска. Если авария прервала операцию после резервирования права на выполнение, она получит `FAILED/interrupted`. Часть сторонних команд могла выполниться. При таймауте работающий обработчик может завершиться позже. Перед новым ключом сверяйте заказ и состояние сервера и сохраняйте резервную копию журнала.
+
+## Отложенная операция
+
+Отправьте запрос с ключом магазина, которому разрешено действие `grant-reward`.
+
+```http
+POST /api/grant-reward
+X-Shared-Secret: <ключ магазина>
+Idempotency-Key: order-10452
+Content-Type: application/json
+
+{"player":"Steve","amount":16}
+```
+
+Если игрок ещё не заходил, ответ `202` содержит `state: WAITING_FIRST_JOIN`, `operation_id` и заголовок `Location`. Для ранее входившего игрока офлайн используется `WAITING_PLAYER`. Отслеживайте запись через `GET /api/operations/{id}`. В ней доступны `updated_at`, `waiting_reason` и `expires_at`. Если срок ожидания не ограничен, `expires_at` равен `null`.
+
+Чтобы отменить ожидание, отправьте `POST /api/operations/{id}/cancel` с тем же именованным ключом. Повторная отмена вернёт `CANCELLED`. Если обработчик уже начал работу, API вернёт `409 operation_not_cancellable`. При превышении HTTP-лимита ответ `429` содержит `retry_after` и заголовок `Retry-After` в секундах.
+
+`GET /api/server` возвращает `server_id`, отображаемое имя, версии и возможности экземпляра. Во время восстановления журнала ответ — `503 starting`. Дождитесь `200 ready` и повторите исходный запрос с тем же ключом. Магазину следует один раз закреплять заказ за целевым сервером в своей БД. Отправка того же ключа на другой сервер может выдать ту же награду повторно. При `interrupted`, таймауте или ошибке хранения сначала сопоставьте заказ с состоянием игры. `command_dispatch` подтверждает приём команды Bukkit, а `verified_handler` подтверждает результат, который проверил Java-обработчик.
 
 ## Java API
 
-Подключите `WebConnector-2.0.0-api.jar` как `compileOnly`, объявите `depend: [WebConnector]` и не включайте копию API в свой JAR. Сервис доступен через:
+Подключите API JAR той же версии, что и серверный WebConnector, как `compileOnly`. Объявите `depend: [WebConnector]` и используйте общий сервис Bukkit.
 
 ```java
 var registration = Bukkit.getServicesManager().getRegistration(WebConnectorAPI.class);
@@ -46,21 +66,27 @@ if (registration == null) throw new IllegalStateException("WebConnector unavaila
 WebConnectorAPI api = registration.getProvider();
 ```
 
-`registerAction(ActionDefinition.builder(...))` задаёт описание, схему, handler, timeout, permission, dangerous, requireIdempotency и exposeHttp. Имена уникальны. По умолчанию обработчик выполняется на основном потоке сервера, а HTTP-публикация выключена. Для фоновой работы без Bukkit используйте `mainThread(false)`. Проверяйте `context.checkDeadline()` между побочными эффектами.
+`registerAction(ActionDefinition.builder(...))` задаёт схему, обработчик, срок выполнения и параметры доступа. Имена уникальны. По умолчанию обработчик выполняется в основном потоке Spigot и Paper или в глобальном регионе Folia. HTTP-публикация выключена до вызова `exposeHttp(true)`. Для фоновой работы без Bukkit используйте `mainThread(false)`. Проверяйте `context.checkDeadline()` между побочными эффектами.
 
-`executeAsync` возвращает future, `submit` — идентификатор либо `Submission`. Перегрузка с `Caller` и idempotency key нужна для заказов и раздельных клиентов. `execute` блокирует поток и запрещён на основном потоке сервера. `Caller.plugin(name)` разрешает обычные локальные действия, но не опасные. Java-плагины являются доверенной частью процесса и не изолируются этой моделью.
+В игровых потоках используйте `submitAsync(action, payload, caller, key)`. Метод возвращает `CompletableFuture<Submission>`. Из `Submission` можно взять ID операции и `completion()` с конечным результатом. `executeAsync` сразу возвращает future результата. Для заказов передавайте явный `Caller` и ключ идемпотентности. `Caller.plugin(name)` разрешает обычные локальные действия. Опасные действия требуют отдельного права. Java-плагины являются доверенной частью процесса.
 
-Есть `getAction`, `hasAction`, `getActions`, `getOperation`, `getOperations`, `unregisterAction` и `publishEvent`. Регистрируйте события со скалярными JSON-данными, без живых Bukkit-объектов. При отключении удаляйте свои регистрации. Уже принятые операции сохраняют обработчик. Completion callback может выполняться на разных потоках — планируйте Bukkit-вызовы явно. [Компилируемый пример](../../examples/java/) проверяет получение сервиса, регистрацию, приватность и выполнение на основном потоке.
+Есть `getAction`, `hasAction`, `getActions`, `getOperation`, `getOperations`, `unregisterAction` и `publishEvent`. Регистрируйте события со скалярными JSON-данными. При отключении удаляйте свои регистрации. Для Bukkit-вызовов из callback планируйте выполнение на серверном потоке. [Компилируемый пример](../../examples/java/) показывает получение сервиса, регистрацию, приватность и выполнение на основном потоке.
+
+Сервис доступен для регистрации в `onEnable`. `ready()` завершится после загрузки журнала. `submitAsync` и `executeAsync` дождутся готовности асинхронно. Синхронные `submit` и `execute` доступны вне игровых потоков. `execute` для отложенного действия может вернуть `code=deferred` и `operationId()`. Для просмотра, отмены и подписок доступны `getPendingOperations(caller)`, `cancelOperation(id, caller)` и `onOperationChanged(listener)`.
+
+На Folia стандартный `mainThread(true)` запускает обработчик в глобальном регионе. Для работы с игроком задайте `.playerThread()` и воспользуйтесь `context.onlinePlayer()` внутри вызова. Такому обработчику нужна политика присутствия игрока с `DEFER` или `REJECT` для офлайна. Для конкретного чанка используйте `api.runInRegion(world, chunkX, chunkZ, task)`. Проверяйте потокобезопасность сторонних API. Составляйте этапы через `CompletionStage`, чтобы игровой поток мог продолжать работу. [Пример проверяемой выдачи на Java](../JAVA_API.md#register-an-action-that-waits-for-a-player)
 
 ## Webhook
 
 Включите `event-dispatch.enabled`, задайте `signing-secret` и маршруты `event-routes`. Маршрут поддерживает `type`, `endpoint`, `signing-secret`, `headers`, `filters`, `event-class`, `priority`, `ignore-cancelled` и шаблоны `payload`. Фильтры сравнивают строковые значения полей после подстановки. `PlayerFirstJoinEvent` сохранён.
 
-Событие содержит `id`, `type`, `timestamp`, `server`, `data`. Для старого плоского формата NodeDashboard используйте `legacy-payload: true`; подпись добавляется и в этом режиме. Шаблоны `{event.player.name}` читают только public-getters, без произвольных методов и `getClass`.
+Событие содержит `id`, `type`, `timestamp`, `server`, `server_id` и `data`. Для старого плоского формата NodeDashboard используйте `legacy-payload: true`. Подпись добавляется в обоих режимах. Шаблоны `{event.player.name}` читают публичные методы получения свойств.
 
 Заголовки: `X-WebConnector-Id`, `X-WebConnector-Timestamp`, `X-WebConnector-Signature`. Подпись — `sha256=` и hex HMAC-SHA256 от UTF-8 `timestamp + "." + raw_body`. Проверяйте исходные байты до разбора JSON, сравнивайте подпись за постоянное время, ограничивайте возраст и дедуплицируйте по ID события. [Тестовый получатель](../../examples/webhook_receiver.py) показывает алгоритм.
 
 2xx завершает доставку. Сетевые ошибки, 408, 429 и 5xx повторяются с exponential backoff до установленного числа попыток. Другие ответы не повторяются, редиректы не выполняются. При повторе ID, timestamp, тело и подпись не меняются. Порядок не гарантирован. Очередь ограничена и хранится в памяти; выключение плагина может потерять недоставленные события. Для платежей нужен отдельный надёжный журнал бизнес-операций.
+
+Операционные события `operation.deferred`, `operation.ready`, `operation.completed`, `operation.failed`, `operation.cancelled` и `operation.expired` отправляются после записи состояния. Подписанный вебхук включает `server_id`. Актуальный статус берите из HTTP API. [Настройка маршрутов](../WEBHOOKS.md#receive-operation-changes).
 
 ## Skript
 

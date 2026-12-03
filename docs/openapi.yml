@@ -1,7 +1,7 @@
 openapi: 3.0.3
 info:
   title: WebConnector API
-  version: 2.0.0
+  version: 2.1.0
   description: Configured Minecraft actions and persistent operation status. Action payload schemas are defined by the server administrator.
 servers:
   - url: http://127.0.0.1:25575/api
@@ -12,7 +12,7 @@ paths:
     post:
       operationId: executeAction
       summary: Execute an explicitly exposed action
-      description: POST is the default action method. Administrators may additionally enable PUT or PATCH with the same contract. Empty bodies mean an empty object. The same caller and idempotency key replay the original operation; changed payloads conflict.
+      description: POST is the default action method. Administrators may also enable PUT or PATCH with the same contract. Player-aware actions can accept an operation while its player is offline. Idempotency keys are local to the target server and named caller.
       parameters:
         - name: action
           in: path
@@ -41,13 +41,21 @@ paths:
             application/json:
               schema: {$ref: '#/components/schemas/ActionResponse'}
         '202':
-          description: Accepted operation; poll its Location
+          description: Durably accepted operation. Poll its Location for progress.
           headers:
             Location: {schema: {type: string}, description: Relative operation status URL}
             X-Request-ID: {schema: {type: string, format: uuid}}
           content:
             application/json:
               schema: {$ref: '#/components/schemas/ActionResponse'}
+              example:
+                status: accepted
+                server_id: survival-01
+                request_id: 1e1f4ad8-b2df-4e31-af29-5c0ef7122f26
+                operation_id: 4d229d42-b471-4816-acbb-e3f374e7e53b
+                operation_request_id: 1e1f4ad8-b2df-4e31-af29-5c0ef7122f26
+                replayed: false
+                state: WAITING_FIRST_JOIN
         '400': {$ref: '#/components/responses/BadRequest'}
         '401': {$ref: '#/components/responses/Unauthorized'}
         '403': {$ref: '#/components/responses/Forbidden'}
@@ -56,6 +64,33 @@ paths:
         '409': {$ref: '#/components/responses/Conflict'}
         '429': {$ref: '#/components/responses/Limited'}
         '500': {$ref: '#/components/responses/Failure'}
+        '503':
+          description: The local player directory is starting
+          content: {application/json: {schema: {$ref: '#/components/schemas/Error'}}}
+  /server:
+    get:
+      operationId: getServer
+      summary: Identify an instance and its capabilities
+      responses:
+        '200':
+          description: Ready instance
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/Server'}
+              example:
+                status: ready
+                server_id: survival-01
+                request_id: 1e1f4ad8-b2df-4e31-af29-5c0ef7122f26
+                server_name: Survival
+                plugin_version: 2.1.0
+                api_version: '2'
+                capabilities: {deferred_actions: true, idempotency: true, operation_cancellation: true}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '429': {$ref: '#/components/responses/Limited'}
+        '503':
+          description: Starting or unavailable instance
+          content: {application/json: {schema: {$ref: '#/components/schemas/Server'}}}
   /operations/{operation_id}:
     get:
       operationId: getOperation
@@ -67,21 +102,51 @@ paths:
           schema: {type: string, format: uuid}
       responses:
         '200':
-          description: Operation status; failed and cancelled operations also return HTTP 200
+          description: Current operation status, including waiting and terminal results
           content:
             application/json:
-              schema:
-                type: object
-                required: [status, request_id, operation]
-                properties:
-                  status: {type: string, enum: [queued, running, completed, failed, cancelled]}
-                  request_id: {type: string, format: uuid}
-                  operation: {$ref: '#/components/schemas/Operation'}
+              schema: {$ref: '#/components/schemas/OperationEnvelope'}
+              example:
+                status: waiting_player
+                server_id: survival-01
+                request_id: 1e1f4ad8-b2df-4e31-af29-5c0ef7122f26
+                operation:
+                  id: 4d229d42-b471-4816-acbb-e3f374e7e53b
+                  action: grant-reward
+                  server_id: survival-01
+                  state: WAITING_PLAYER
+                  waiting_reason: player_offline
+                  created_at: '2026-12-01T10:00:00Z'
+                  updated_at: '2026-12-01T10:00:00Z'
+                  expires_at: null
+                  initiator: key:shop
+                  request_id: 1e1f4ad8-b2df-4e31-af29-5c0ef7122f26
         '400': {$ref: '#/components/responses/BadRequest'}
         '401': {$ref: '#/components/responses/Unauthorized'}
         '403': {$ref: '#/components/responses/Forbidden'}
         '404': {$ref: '#/components/responses/NotFound'}
         '405': {$ref: '#/components/responses/MethodNotAllowed'}
+        '429': {$ref: '#/components/responses/Limited'}
+        '500': {$ref: '#/components/responses/Failure'}
+  /operations/{operation_id}/cancel:
+    post:
+      operationId: cancelOperation
+      summary: Cancel an operation before the handler begins
+      parameters:
+        - name: operation_id
+          in: path
+          required: true
+          schema: {type: string, format: uuid}
+      responses:
+        '200':
+          description: Cancelled operation or replay of an existing cancellation
+          content: {application/json: {schema: {$ref: '#/components/schemas/OperationEnvelope'}}}
+        '400': {$ref: '#/components/responses/BadRequest'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '404': {$ref: '#/components/responses/NotFound'}
+        '405': {$ref: '#/components/responses/MethodNotAllowed'}
+        '409': {$ref: '#/components/responses/Conflict'}
         '429': {$ref: '#/components/responses/Limited'}
         '500': {$ref: '#/components/responses/Failure'}
 components:
@@ -92,6 +157,34 @@ components:
       name: X-Shared-Secret
       description: Default header; administrators may configure a different header name.
   schemas:
+    State:
+      type: string
+      enum: [WAITING_FIRST_JOIN, WAITING_PLAYER, QUEUED, RUNNING, COMPLETED, FAILED, CANCELLED, EXPIRED]
+    Server:
+      type: object
+      required: [status, server_id, server_name, request_id, plugin_version, api_version, capabilities]
+      properties:
+        status: {type: string, enum: [ready, starting, unavailable]}
+        server_id: {type: string}
+        server_name: {type: string}
+        request_id: {type: string, format: uuid}
+        plugin_version: {type: string}
+        api_version: {type: string}
+        capabilities:
+          type: object
+          required: [deferred_actions, idempotency, operation_cancellation]
+          properties:
+            deferred_actions: {type: boolean}
+            idempotency: {type: boolean}
+            operation_cancellation: {type: boolean}
+    OperationEnvelope:
+      type: object
+      required: [status, server_id, request_id, operation]
+      properties:
+        status: {type: string, enum: [waiting_first_join, waiting_player, queued, running, completed, failed, cancelled, expired]}
+        server_id: {type: string}
+        request_id: {type: string, format: uuid}
+        operation: {$ref: '#/components/schemas/Operation'}
     Result:
       type: object
       required: [successful, code, message]
@@ -99,36 +192,45 @@ components:
         successful: {type: boolean}
         code: {type: string}
         message: {type: string}
+        confirmation: {type: string, enum: [command_dispatch, verified_handler]}
     ActionResponse:
       type: object
-      required: [status, request_id, operation_id, operation_request_id, replayed]
+      required: [status, server_id, request_id, operation_id, operation_request_id, replayed]
       properties:
         status: {type: string, enum: [success, accepted, error]}
         request_id: {type: string, format: uuid}
+        server_id: {type: string}
         operation_id: {type: string, format: uuid}
         operation_request_id: {type: string, format: uuid}
         replayed: {type: boolean}
+        state: {$ref: '#/components/schemas/State'}
         result: {$ref: '#/components/schemas/Result'}
     Operation:
       type: object
-      required: [id, action, created_at, state, initiator, request_id]
+      required: [id, server_id, action, created_at, updated_at, expires_at, state, initiator, request_id]
       properties:
         id: {type: string, format: uuid}
         action: {type: string}
+        server_id: {type: string}
         created_at: {type: string, format: date-time}
+        updated_at: {type: string, format: date-time}
         completed_at: {type: string, format: date-time}
-        state: {type: string, enum: [QUEUED, RUNNING, COMPLETED, FAILED, CANCELLED]}
+        expires_at: {type: string, format: date-time, nullable: true}
+        waiting_reason: {type: string, enum: [player_never_joined, player_offline]}
+        state: {$ref: '#/components/schemas/State'}
         result: {$ref: '#/components/schemas/Result'}
         initiator: {type: string}
         request_id: {type: string, format: uuid}
     Error:
       type: object
-      required: [status, request_id, code, message]
+      required: [status, server_id, request_id, code, message]
       properties:
         status: {type: string, enum: [error]}
         request_id: {type: string, format: uuid}
+        server_id: {type: string}
         code: {type: string}
         message: {type: string}
+        retry_after: {type: integer, minimum: 1, description: Recommended retry delay in seconds}
   responses:
     BadRequest:
       description: Invalid JSON, schema, content type, body size, duplicate header, operation ID or idempotency key
@@ -147,11 +249,11 @@ components:
       headers: {Allow: {schema: {type: string}}}
       content: {application/json: {schema: {$ref: '#/components/schemas/Error'}}}
     Conflict:
-      description: Idempotency key used with a different payload/action, or dangerous operation already running
+      description: Idempotency conflict, player policy rejection, active dangerous action, or operation past the cancellation boundary
       content: {application/json: {schema: {$ref: '#/components/schemas/Error'}}}
     Limited:
-      description: Rate limit, action queue or persistent operation journal is full
-      headers: {Retry-After: {schema: {type: integer, example: 60}}}
+      description: HTTP rate or concurrency limit, action queue, deferred queue or persistent journal limit
+      headers: {Retry-After: {schema: {type: integer, minimum: 1, example: 15}}}
       content: {application/json: {schema: {$ref: '#/components/schemas/Error'}}}
     Failure:
       description: Internal or storage failure, or a failed operation with a safe result and operation ID

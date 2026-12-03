@@ -1,5 +1,17 @@
 # Changelog
 
+## 2.1.0
+
+- Added per-action player requirements, durable first-join and offline waiting, expiration, and cancellation in HTTP and Java.
+- Added operation webhooks, deferred administration commands, and distinct command-dispatch and verified-handler confirmations.
+- Added named-key IP ranges, opt-in trusted proxy chains, and HTTP limits for global, IP, key, action, concurrency, and authentication-failure traffic.
+- Added stable server IDs and `GET /api/server` for independent deployments in a Minecraft network.
+- Added one server JAR for Spigot, Paper, and Folia, with global, player, and chunk scheduling.
+- Moved journal recovery and configured file operations off game threads. Use `ready()` to observe startup and `submitAsync()` to submit from game callbacks.
+- Added live Folia tests for restart recovery, inventory delivery, entity migration, cancellation and concurrent requests.
+
+Calls to synchronous `submit()` from game threads must use `submitAsync()`. Wait for `ready()` in Java or `200 ready` over HTTP before resuming integrations. [Upgrade guide](docs/MIGRATION.md#upgrade-an-existing-2x-installation)
+
 ## 2.0.0 — 2026-09-19
 
 - Added a public Java API registered through Bukkit ServicesManager and a shared action service for HTTP and Java callers.

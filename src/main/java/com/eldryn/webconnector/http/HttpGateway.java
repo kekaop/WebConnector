@@ -2,6 +2,7 @@ package com.eldryn.webconnector.http;
 
 import com.eldryn.webconnector.api.*;
 import com.eldryn.webconnector.core.*;
+import com.google.gson.*;
 import com.sun.net.httpserver.*;
 import java.io.*;
 import java.net.*;
@@ -10,53 +11,120 @@ import java.nio.ByteBuffer;
 import java.nio.charset.CodingErrorAction;
 import java.util.*;
 import java.util.concurrent.*;
+import java.util.concurrent.atomic.*;
 
 public final class HttpGateway implements AutoCloseable {
     public record Settings(String host, int port, String path, String header, int maxBodyBytes,
                            int timeoutSeconds, int ipLimit, int threads, Set<String> methods) { }
+    public record ServerInfo(String id, String name, String pluginVersion, boolean deferredActions) { }
+    private record Policy(SecurityPolicy security, HttpRateLimits limits) { }
+    private static final Gson HTTP_JSON = new GsonBuilder().disableHtmlEscaping().serializeNulls().create();
     private final ActionService service;
-    private volatile SecurityPolicy security;
+    private volatile Policy policy;
     private final Settings settings;
+    private final ServerInfo info;
     private final HttpServer server;
     private final ThreadPoolExecutor executor;
     private final ScheduledThreadPoolExecutor timer;
     private final RateLimiter ipLimiter = new RateLimiter(20000);
+    private final AtomicInteger active = new AtomicInteger();
+    private final LongAdder incoming = new LongAdder(), allowed = new LongAdder(), blocked = new LongAdder(),
+            limited = new LongAdder(), authFailed = new LongAdder();
     public HttpGateway(ActionService service, SecurityPolicy security, Settings settings) throws IOException {
-        this.service = service; this.security = security; this.settings = settings;
+        this(service, security, settings, null, new ServerInfo("minecraft", "minecraft", "2.0.0", true));
+    }
+    public HttpGateway(ActionService service, SecurityPolicy security, Settings settings,
+                       HttpRateLimits.Settings limits, ServerInfo info) throws IOException {
+        this.service = service; this.settings = settings; this.info = info;
+        this.policy = new Policy(security, limits == null ? null : new HttpRateLimits(limits));
         server = HttpServer.create(new InetSocketAddress(settings.host, settings.port), 64);
         executor = new ThreadPoolExecutor(settings.threads, settings.threads, 0, TimeUnit.MILLISECONDS,
                 new ArrayBlockingQueue<>(64), ActionService.factory("http"), new ThreadPoolExecutor.CallerRunsPolicy());
         timer = new ScheduledThreadPoolExecutor(1, ActionService.factory("http-timeouts")); timer.setRemoveOnCancelPolicy(true);
         server.setExecutor(executor); server.createContext("/", this::handle);
+        service.httpCallers(this::resolveCaller);
     }
     public void start() { server.start(); }
     public int port() { return server.getAddress().getPort(); }
     public Settings settings() { return settings; }
-    public void security(SecurityPolicy value) { security = value; }
+    public void security(SecurityPolicy value) { policy = new Policy(value, policy.limits()); }
+    public void configure(SecurityPolicy security, HttpRateLimits.Settings settings) {
+        HttpRateLimits previous = policy.limits();
+        HttpRateLimits next = settings == null ? null : previous != null && previous.settings().equals(settings) ? previous : new HttpRateLimits(settings);
+        policy = new Policy(security, next);
+    }
+    public Caller resolveCaller(String identity, String address) { return policy.security().resolveCaller(identity, address); }
+    public Map<String, Long> statistics() {
+        return Map.of("incoming", incoming.sum(), "allowed", allowed.sum(), "ip_forbidden", blocked.sum(),
+                "rate_limited", limited.sum(), "authentication_failures", authFailed.sum(), "active", (long) active.get());
+    }
     private void handle(HttpExchange exchange) throws IOException {
+        incoming.increment();
+        int concurrent = active.incrementAndGet();
         UUID requestId = UUID.randomUUID();
-        ScheduledFuture<?> deadline = timer.schedule(exchange::close, settings.timeoutSeconds + 1L, TimeUnit.SECONDS);
+        ScheduledFuture<?> deadline = null;
         try {
-            if (!ipLimiter.acquire(exchange.getRemoteAddress().getAddress().getHostAddress(), settings.ipLimit))
-                throw new ActionException(429, "rate_limited", "Source address rate limit exceeded");
-            Caller caller = security.authenticate(exchange.getRemoteAddress().getAddress(), singleHeader(exchange, settings.header));
+            Policy current = policy;
+            HttpRateLimits limits = current.limits();
+            if (limits != null && limits.settings().enabled() && concurrent > limits.settings().concurrent()) throw HttpRateLimits.exceeded(1);
+            deadline = timer.schedule(exchange::close, settings.timeoutSeconds + 1L, TimeUnit.SECONDS);
+            if (limits != null) limits.global();
+            SecurityPolicy.Client client = current.security().clientAddress(exchange.getRemoteAddress().getAddress(),
+                    exchange.getRequestHeaders().get("X-Forwarded-For"), exchange.getRequestHeaders().get("X-Real-IP"));
+            String address = InetAddress.getByAddress(client.address().getAddress()).getHostAddress();
+            if (limits != null) limits.ip(address);
+            else if (!ipLimiter.acquire(address, settings.ipLimit)) throw HttpRateLimits.exceeded(ipLimiter.retryAfterSeconds());
+            current.security().checkAddress(client.address());
+            Caller caller;
+            if (limits != null) limits.beginAuthentication(address);
+            boolean badCredential = false;
+            try { caller = current.security().authenticate(client.address(), singleHeader(exchange, settings.header), client.direct()); }
+            catch (ActionException e) {
+                if (e.httpStatus() == 401) {
+                    authFailed.increment();
+                    badCredential = true;
+                }
+                throw e;
+            } finally { if (limits != null && !badCredential) limits.refundAuthentication(address); }
+            if (limits != null) limits.key(caller.name());
             String path = exchange.getRequestURI().getRawPath();
             String prefix = settings.path + "/";
             if (!path.startsWith(prefix) || exchange.getRequestURI().getRawQuery() != null || path.contains("%")) throw new ActionException(404, "not_found", "Endpoint not found");
             String resource = path.substring(prefix.length());
+            if (resource.equals("server") && exchange.getRequestMethod().equals("GET")) {
+                if (limits == null) service.limitRead(caller);
+                allowed.increment();
+                String status = !service.healthy() ? "unavailable" : !service.playerDirectoryReady() ? "starting" : "ready";
+                Map<String, Object> body = envelope(status, requestId);
+                body.put("server_name", info.name());
+                body.put("plugin_version", info.pluginVersion());
+                body.put("api_version", "2");
+                body.put("capabilities", Map.of("deferred_actions", info.deferredActions(), "idempotency", true, "operation_cancellation", true));
+                send(exchange, status.equals("ready") ? 200 : 503, body);
+                return;
+            }
             if (resource.startsWith("operations/")) {
-                service.limitRead(caller);
-                requireMethod(exchange, Set.of("GET"));
+                service.requireReady();
+                if (limits == null) service.limitRead(caller);
+                String operationPath = resource.substring("operations/".length());
+                boolean cancel = operationPath.endsWith("/cancel");
+                requireMethod(exchange, cancel ? Set.of("POST") : Set.of("GET"));
+                String text = cancel ? operationPath.substring(0, operationPath.length() - "/cancel".length()) : operationPath;
                 UUID id;
-                try { id = UUID.fromString(resource.substring("operations/".length())); }
+                try { id = UUID.fromString(text); if (!id.toString().equalsIgnoreCase(text)) throw new IllegalArgumentException(); }
                 catch (IllegalArgumentException e) { throw new ActionException(400, "invalid_operation", "Invalid operation ID"); }
-                OperationStatus operation = service.getOperation(id).orElseThrow(() -> new ActionException(404, "not_found", "Operation not found"));
-                if (!operation.initiator().equals(caller.name()) || !caller.permits(operation.action())) throw new ActionException(404, "not_found", "Operation not found");
+                allowed.increment();
+                OperationStatus operation = cancel ? service.cancel(id, caller) : service.getOperation(id, caller)
+                        .orElseThrow(() -> new ActionException(404, "not_found", "Operation not found"));
                 Map<String, Object> body = envelope(operation.state().name().toLowerCase(Locale.ROOT), requestId);
                 body.put("operation", operationBody(operation)); send(exchange, 200, body); return;
             }
             requireMethod(exchange, settings.methods);
             if (!resource.matches("[A-Za-z0-9_-][A-Za-z0-9_.-]{0,63}")) throw new ActionException(404, "not_found", "Action not found");
+            String idempotencyKey = singleHeader(exchange, "Idempotency-Key");
+            service.authorizeHttpAction(resource, caller, idempotencyKey);
+            if (limits != null) limits.action(resource);
+            allowed.increment();
             String length = singleHeader(exchange, "Content-Length");
             if (length != null) {
                 try { if (Long.parseLong(length) < 0 || Long.parseLong(length) > settings.maxBodyBytes) throw new NumberFormatException(); }
@@ -72,28 +140,51 @@ public final class HttpGateway implements AutoCloseable {
             catch (IllegalArgumentException | java.nio.charset.CharacterCodingException e) { throw new ActionException(400, "invalid_json", "Expected a valid UTF-8 JSON object"); }
             // Validate all request headers before reserving or dispatching any side effect.
             String prefer = singleHeader(exchange, "Prefer");
-            Submission submission = service.submit(resource, payload, caller, singleHeader(exchange, "Idempotency-Key"), requestId);
+            Submission submission = service.submit(resource, payload, caller, idempotencyKey, requestId, address, limits != null);
             Map<String, Object> body = envelope("accepted", requestId);
             body.put("operation_id", submission.operationId().toString()); body.put("operation_request_id", submission.requestId().toString()); body.put("replayed", submission.replayed());
             exchange.getResponseHeaders().set("Location", prefix + "operations/" + submission.operationId());
+            OperationStatus currentOperation = service.getOperation(submission.operationId()).orElse(null);
+            if (currentOperation != null && currentOperation.state().waiting()) {
+                body.put("state", currentOperation.state());
+                send(exchange, 202, body);
+                return;
+            }
             boolean async = service.getAction(resource).map(ActionDefinition::asynchronous).orElse(true)
                     || "respond-async".equalsIgnoreCase(prefer);
-            if (async && !submission.completion().isDone()) { send(exchange, 202, body); return; }
+            if (async && !submission.completion().isDone()) { accepted(exchange, body, submission.operationId()); return; }
             try {
                 ActionResult result = submission.completion().get(settings.timeoutSeconds, TimeUnit.SECONDS);
                 body.put("status", result.successful() ? "success" : "error"); body.put("result", result);
+                if (service.deferredDetails(submission.operationId()).isPresent()) {
+                    service.getOperation(submission.operationId()).ifPresent(operation -> body.put("state", operation.state()));
+                }
                 send(exchange, result.successful() ? 200 : 500, body);
-            } catch (TimeoutException e) { send(exchange, 202, body); }
+            } catch (TimeoutException e) { accepted(exchange, body, submission.operationId()); }
         } catch (ActionException e) {
             Map<String, Object> body = envelope("error", requestId); body.put("code", e.code()); body.put("message", e.getMessage());
-            if (e.httpStatus() == 429) exchange.getResponseHeaders().set("Retry-After", "60");
+            if (e.code().equals("ip_forbidden")) blocked.increment();
+            if (e.httpStatus() == 429) {
+                if (e.code().equals("rate_limited")) limited.increment();
+                long retry = e.retryAfter() > 0 ? e.retryAfter() : 1;
+                exchange.getResponseHeaders().set("Retry-After", Long.toString(retry));
+                body.put("retry_after", retry);
+            }
             send(exchange, e.httpStatus(), body);
         } catch (InterruptedException e) {
             Thread.currentThread().interrupt();
         } catch (Exception e) {
             Map<String, Object> body = envelope("error", requestId); body.put("code", "server_error"); body.put("message", "Unable to complete request");
             send(exchange, 500, body);
-        } finally { deadline.cancel(false); exchange.close(); }
+        } finally {
+            if (deadline != null) deadline.cancel(false);
+            active.decrementAndGet();
+            exchange.close();
+        }
+    }
+    private void accepted(HttpExchange exchange, Map<String, Object> body, UUID operation) throws IOException {
+        service.getOperation(operation).ifPresent(status -> body.put("state", status.state()));
+        send(exchange, 202, body);
     }
     private static String singleHeader(HttpExchange exchange, String name) {
         List<String> values = exchange.getRequestHeaders().get(name);
@@ -107,16 +198,25 @@ public final class HttpGateway implements AutoCloseable {
             throw new ActionException(405, "method_not_allowed", "Method is not allowed on this endpoint");
         }
     }
-    private static Map<String, Object> envelope(String status, UUID requestId) {
-        Map<String, Object> body = new LinkedHashMap<>(); body.put("status", status); body.put("request_id", requestId.toString()); return body;
+    private Map<String, Object> envelope(String status, UUID requestId) {
+        Map<String, Object> body = new LinkedHashMap<>(); body.put("status", status); body.put("request_id", requestId.toString()); body.put("server_id", info.id()); return body;
     }
-    private static Map<String, Object> operationBody(OperationStatus o) {
+    private Map<String, Object> operationBody(OperationStatus o) {
         Map<String, Object> map = new LinkedHashMap<>();
         map.put("id", o.id()); map.put("action", o.action()); map.put("created_at", o.createdAt()); map.put("completed_at", o.completedAt());
-        map.put("state", o.state()); map.put("result", o.result()); map.put("initiator", o.initiator()); map.put("request_id", o.requestId()); return map;
+        map.put("state", o.state()); map.put("result", o.result()); map.put("initiator", o.initiator()); map.put("request_id", o.requestId());
+        map.put("server_id", o.serverId() == null ? info.id() : o.serverId());
+        map.put("updated_at", o.updatedAt());
+        map.put("waiting_reason", o.waitingReason());
+        map.put("expires_at", o.expiresAt());
+        return map;
     }
     private static void send(HttpExchange exchange, int code, Map<String, Object> body) throws IOException {
-        byte[] bytes = Json.GSON.toJson(body).getBytes(StandardCharsets.UTF_8);
+        JsonObject wire = Json.GSON.toJsonTree(body).getAsJsonObject();
+        if (body.get("operation") instanceof Map<?, ?> operation && operation.get("expires_at") == null) {
+            wire.getAsJsonObject("operation").add("expires_at", JsonNull.INSTANCE);
+        }
+        byte[] bytes = HTTP_JSON.toJson(wire).getBytes(StandardCharsets.UTF_8);
         exchange.getResponseHeaders().set("Content-Type", "application/json; charset=utf-8");
         exchange.getResponseHeaders().set("Cache-Control", "no-store");
         exchange.getResponseHeaders().set("X-Content-Type-Options", "nosniff");
